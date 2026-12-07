@@ -1,0 +1,5 @@
+# 课程限制 Flask 2.x；解析后以实测版本锁定。
+Flask==2.3.3
+Jinja2>=3.1.6,<4
+PyMySQL[rsa]>=1.1.2,<2
+pymongo>=4,<5
