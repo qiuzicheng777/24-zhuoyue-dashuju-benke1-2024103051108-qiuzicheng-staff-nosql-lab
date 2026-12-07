@@ -11,20 +11,39 @@
 import datetime
 import json
 import time
+from contextlib import contextmanager
 
 from .. import config, db_mongo, db_mysql
+
+# 批量加载模式：跳过逐事件的部门统计重算，结束时统一重算一次（加速大批量初始投影）
+BULK_MODE = False
+
+# 部门 id→name 小表缓存（部门几乎不变，避免每条事件都查权威库）
+_DEPT_CACHE = {"data": None, "ts": 0.0}
+_DEPT_CACHE_TTL = 60.0
 
 
 def _now():
     return datetime.datetime.now()
 
 
+def reset_dept_cache() -> None:
+    _DEPT_CACHE["data"] = None
+    _DEPT_CACHE["ts"] = 0.0
+
+
 def _dept_id_map() -> dict:
-    """从权威库取部门 id→name 小表，供部门统计补全空部门名称。"""
+    """从权威库取部门 id→name 小表（带 60s 缓存）。"""
+    now = time.time()
+    if _DEPT_CACHE["data"] is not None and now - _DEPT_CACHE["ts"] < _DEPT_CACHE_TTL:
+        return _DEPT_CACHE["data"]
     with db_mysql.connect() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT dept_id, name FROM departments")
-            return {r["dept_id"]: r["name"] for r in cur.fetchall()}
+            data = {r["dept_id"]: r["name"] for r in cur.fetchall()}
+    _DEPT_CACHE["data"] = data
+    _DEPT_CACHE["ts"] = now
+    return data
 
 
 def recompute_dept_stats(dept_ids):
@@ -46,7 +65,9 @@ def recompute_dept_stats(dept_ids):
         }},
     ]
     result = {doc["_id"]: doc for doc in db["employees"].aggregate(pipeline)}
+    existing = {d["_id"] for d in db["dept_stats"].find({}, {"_id": 1})}
     refreshed = _now()
+    # 重算受影响部门
     for did in dept_ids:
         r = result.get(did)
         doc = {
@@ -59,11 +80,21 @@ def recompute_dept_stats(dept_ids):
             "refreshed_at": refreshed,
         }
         db["dept_stats"].replace_one({"_id": did}, doc, upsert=True)
+    # 物化报表完整性：确保权威库中的每个部门都有一条记录（未触及的部门人数记 0）
+    for did, name in names.items():
+        if did not in existing and did not in result:
+            db["dept_stats"].replace_one({"_id": did}, {
+                "_id": did, "dept_name": name, "count": 0,
+                "avg_salary": None, "max_salary": None, "min_salary": None,
+                "refreshed_at": refreshed,
+            }, upsert=True)
 
 
-def _project_one(event: dict) -> float:
-    """投影单条事件到 mongo，返回同步延迟（毫秒）；失败抛异常。"""
-    started = time.perf_counter()
+def _project_one(event: dict):
+    """投影单条事件到 mongo；返回端到端同步延迟（毫秒，事件产生→投影完成），失败抛异常。
+
+    已应用过（或被更新事件覆盖）的事件幂等跳过，返回 None（不计入延迟统计）。
+    """
     payload = json.loads(event["payload"])
     emp_no = payload.get("emp_no")
     if not emp_no:
@@ -76,8 +107,7 @@ def _project_one(event: dict) -> float:
     existing = coll.find_one({"_id": emp_no}, {"last_event_id": 1})
     last_applied = existing.get("last_event_id", 0) if existing else 0
     if event["event_id"] <= last_applied:
-        # 已应用过或被更新事件覆盖：幂等跳过
-        return (time.perf_counter() - started) * 1000
+        return None  # 幂等跳过：不重复应用、不计延迟
 
     doc = {
         "_id": payload["emp_no"],
@@ -115,9 +145,24 @@ def _project_one(event: dict) -> float:
     before = op.get("before")
     if before and before.get("dept_id") and before["dept_id"] != payload["dept_id"]:
         affected.add(before["dept_id"])
-    recompute_dept_stats(affected)
+    if not BULK_MODE:
+        recompute_dept_stats(affected)
 
-    return (time.perf_counter() - started) * 1000
+    # 端到端同步延迟：从事件产生（created_at）到投影完成
+    return (datetime.datetime.now() - event["created_at"]).total_seconds() * 1000
+
+
+@contextmanager
+def bulk_mode():
+    """批量投影：期间不逐事件重算部门统计，退出时统一重算全部部门。"""
+    global BULK_MODE
+    old = BULK_MODE
+    BULK_MODE = True
+    try:
+        yield
+    finally:
+        BULK_MODE = old
+        recompute_dept_stats(list(_dept_id_map().keys()))
 
 
 def _mark_done(cur, event_id: int) -> None:
@@ -162,7 +207,8 @@ def process_once(batch: int = None) -> dict:
                     _mark_done(cur, ev["event_id"])
                     conn.commit()
                     stats["done"] += 1
-                    stats["latencies_ms"].append(latency)
+                    if latency is not None:
+                        stats["latencies_ms"].append(latency)
                 except Exception as ex:  # 投影失败：退避重试，不影响其他聚合
                     conn.rollback()
                     _mark_retry(cur, ev["event_id"], ev["retry_count"], repr(ex))

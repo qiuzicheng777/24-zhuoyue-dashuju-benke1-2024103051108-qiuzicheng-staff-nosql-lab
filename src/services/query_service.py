@@ -65,9 +65,17 @@ def get_employee_detail(emp_no: str) -> dict:
 
 
 def department_stats() -> list:
-    """物化报表路径：直接读 dept_stats，按人数降序。"""
-    cur = db_mongo.dept_stats().find({}, {"_id": 0}).sort("count", -1)
-    return list(cur)
+    """物化报表路径：读 dept_stats，按人数降序；与权威库部门表合并以补全人数为 0 的部门。"""
+    by_id = {}
+    for doc in db_mongo.dept_stats().find({}):
+        doc["dept_id"] = doc.pop("_id")
+        by_id[doc["dept_id"]] = doc
+    from .projection import _dept_id_map
+    for did, name in _dept_id_map().items():
+        if did not in by_id:
+            by_id[did] = {"dept_id": did, "dept_name": name, "count": 0,
+                          "avg_salary": None, "max_salary": None, "min_salary": None}
+    return sorted(by_id.values(), key=lambda x: x["count"], reverse=True)
 
 
 def department_stats_realtime() -> list:
