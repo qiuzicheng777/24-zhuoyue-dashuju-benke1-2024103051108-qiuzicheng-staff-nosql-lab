@@ -1,59 +1,54 @@
-"""双库对账：比较 MySQL 权威库与 MongoDB 派生库的员工数据，输出差异清单。
+"""Read-only reporting. A quiet and verifiable watermark is required for CLEAN."""
+import json
+from bson.decimal128 import Decimal128
 
-只报告，不自动修复（对齐 4.2 对账机制：不自动修复，只报告）。
-差异类别：缺档（MySQL 有 Mongo 无）、薪资差异、状态差异（status/deleted）、冗余（Mongo 有 MySQL 无）。
-"""
 from .. import db_mongo, db_mysql
+from .projection import counts, salary_text
 
 
-def run() -> dict:
-    mysql_rows = {}
-    with db_mysql.connect() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT emp_no, name, dept_id, salary, status, deleted FROM employees"
-            )
-            for r in cur.fetchall():
-                mysql_rows[r["emp_no"]] = r
+def source_marker(cur):
+    cur.execute("SELECT COUNT(*) n, COALESCE(MAX(event_id),0) latest,"
+                " COALESCE(SUM(status='PENDING'),0) pending, COALESCE(SUM(status='FAILED'),0) failed"
+                " FROM outbox_events")
+    return cur.fetchone()
 
-    mongo_docs = {}
-    for doc in db_mongo.employees().find(
-        {}, {"name": 1, "dept_id": 1, "salary": 1, "status": 1, "deleted": 1}
-    ):
-        mongo_docs[doc["_id"]] = doc
 
-    missing = []          # 缺档：权威库有，派生库无
-    salary_diff = []      # 薪资差异
-    status_diff = []      # 状态 / 删除标记差异
-    for emp_no, m in mysql_rows.items():
-        doc = mongo_docs.get(emp_no)
+def run():
+    with db_mysql.connect() as conn, conn.cursor() as cur:
+        cur.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
+        marker0 = source_marker(cur)
+        cur.execute("SELECT e.emp_no,e.name,e.dept_id,d.name dept_name,e.salary,e.hire_date,e.status,"
+                    "e.deleted,e.profile,e.version FROM employees e JOIN departments d ON d.dept_id=e.dept_id")
+        authority = {d["emp_no"]: d for d in cur.fetchall()}
+    docs = {d["_id"]: d for d in db_mongo.employees().find({})}
+    with db_mysql.connect() as conn, conn.cursor() as cur:
+        marker1 = source_marker(cur)
+    categories = dict(missing=[], extra=[], salary_diff=[], status_diff=[], field_diff=[])
+    for ident, row in authority.items():
+        doc = docs.get(ident)
         if doc is None:
-            missing.append({"emp_no": emp_no, "name": m["name"]})
+            categories["missing"].append(ident)
             continue
-        if float(m["salary"]) != float(doc.get("salary") or 0):
-            salary_diff.append({
-                "emp_no": emp_no, "mysql": float(m["salary"]),
-                "mongo": float(doc.get("salary") or 0),
-            })
-        if m["status"] != doc.get("status") or int(m["deleted"]) != int(doc.get("deleted", 0)):
-            status_diff.append({
-                "emp_no": emp_no,
-                "mysql": {"status": m["status"], "deleted": int(m["deleted"])},
-                "mongo": {"status": doc.get("status"), "deleted": int(doc.get("deleted", 0))},
-            })
-
-    extra = [{"emp_no": eid} for eid in mongo_docs if eid not in mysql_rows]  # 冗余
-
-    return {
-        "mysql_count": len(mysql_rows),
-        "mongo_count": len(mongo_docs),
-        "missing": missing,
-        "salary_diff": salary_diff,
-        "status_diff": status_diff,
-        "extra": extra,
-        "diff_total": len(missing) + len(salary_diff) + len(status_diff) + len(extra),
-    }
+        missing = [k for k in ("name", "dept_id", "dept_name", "hire_date", "profile", "version") if k not in doc]
+        expected = {k:row[k] for k in ("name","dept_id","dept_name","version")}
+        expected["hire_date"] = row["hire_date"].isoformat()
+        expected["profile"] = json.loads(row["profile"]) if isinstance(row["profile"], str) else row["profile"]
+        fields = sorted(set(missing) | {k for k, value in expected.items() if doc.get(k) != value})
+        if fields:
+            categories["field_diff"].append({"emp_no":ident,"fields":fields})
+        actual = doc.get("salary")
+        if not isinstance(actual, Decimal128) or salary_text(actual) != salary_text(row["salary"]):
+            categories["salary_diff"].append({"emp_no":ident})
+        if "deleted" not in doc or "status" not in doc or doc["deleted"] != row["deleted"] or doc["status"] != row["status"]:
+            categories["status_diff"].append({"emp_no":ident})
+    categories["extra"] = sorted(docs.keys() - authority.keys())
+    n = sum(len(v) for v in categories.values())
+    state = "SYNCING" if marker0 != marker1 or marker1["pending"] else ("FAILED_EVENTS" if marker1["failed"] else ("DIRTY" if n else "CLEAN"))
+    if marker1["failed"]:
+        state = "FAILED_EVENTS"
+    return {"mysql_count":len(authority), "mongo_count":len(docs), **categories, "diff_total":n,
+            "state":state,"outbox":counts(),"watermark_before":marker0,"watermark_after":marker1}
 
 
-def is_clean(report: dict) -> bool:
-    return report["diff_total"] == 0
+def is_clean(report):
+    return report["state"] == "CLEAN" and report["diff_total"] == 0

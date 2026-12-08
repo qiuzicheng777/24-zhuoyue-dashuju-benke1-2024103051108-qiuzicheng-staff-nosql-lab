@@ -4,16 +4,18 @@
 请求内绝不直接双写（A1），跨库同步由独立 Worker 完成。
 """
 from flask import Flask, jsonify, request
+import os
 
 from . import db_mysql
 from .errors import ConflictError, NotFoundError, ValidationError
-from .services import employee_service, projection, query_service
+from .services import employee_service, query_service
 
 
 def create_app() -> Flask:
     app = Flask(__name__)
-    app.config["JSON_SORT_KEYS"] = False
-    app.config["JSON_AS_ASCII"] = False
+    app.json.sort_keys = False
+    app.json.ensure_ascii = False
+    app.config["MAX_CONTENT_LENGTH"] = 64 * 1024
 
     # ---------------- 错误处理 ----------------
     @app.errorhandler(ValidationError)
@@ -39,6 +41,29 @@ def create_app() -> Flask:
     def _http_500(e):
         return jsonify({"error": "server_error", "message": "服务器内部错误"}), 500
 
+    def body(optional=False):
+        if optional and not request.get_data(cache=True):
+            return {}
+        result = request.get_json(silent=True)
+        if not isinstance(result, dict):
+            raise ValidationError("请求体必须为 JSON 对象")
+        return result
+
+    def query_int(name, default):
+        try:
+            return int(request.args.get(name, default))
+        except (TypeError, ValueError):
+            raise ValidationError(f"{name} 必须是整数") from None
+
+    def query_bool(name):
+        value = request.args.get(name, "0")
+        if value not in ("0","1","true","false"):
+            raise ValidationError(f"{name} 必须是布尔值")
+        return value in ("1","true")
+
+    # Local lab only. Actor is a server-side demo identity, not client supplied.
+    actor = "local-demo"
+
     # ---------------- 根 / 健康 ----------------
     @app.get("/")
     def index():
@@ -63,17 +88,17 @@ def create_app() -> Flask:
     # ---------------- 查询侧（读 Mongo） ----------------
     @app.get("/api/employees")
     def list_employees():
-        page = int(request.args.get("page", 1))
-        size = int(request.args.get("size", 20))
+        page = query_int("page", 1)
+        size = query_int("size", 20)
         sort = request.args.get("sort", "emp_no")
-        desc = request.args.get("desc", "0") in ("1", "true", "True")
+        desc = query_bool("desc")
         data = query_service.list_employees(
             page=page, size=size,
             dept_id=request.args.get("dept_id") or None,
             hire_from=request.args.get("hire_from") or None,
             hire_to=request.args.get("hire_to") or None,
             sort=sort, desc=desc,
-            include_deleted=request.args.get("include_deleted", "0") in ("1", "true"),
+            include_deleted=query_bool("include_deleted"),
         )
         return jsonify(data)
 
@@ -99,35 +124,35 @@ def create_app() -> Flask:
     # ---------------- 命令侧（写 MySQL + Outbox） ----------------
     @app.post("/api/employees")
     def create_employee():
-        body = request.get_json(silent=True) or {}
-        operator = body.pop("operator", "api")
-        emp_no = employee_service.create_employee(body, operator=operator)
+        data = body()
+        emp_no = employee_service.create_employee(data, operator=actor)
         return jsonify({"emp_no": emp_no, "status": "accepted",
                         "note": "已写入权威库并生成 Outbox 事件，MongoDB 由 Worker 异步投影"}), 201
 
     @app.put("/api/employees/<emp_no>")
     def update_employee(emp_no):
-        body = request.get_json(silent=True) or {}
-        if "expected_version" not in body:
+        data = body()
+        if "expected_version" not in data:
             return jsonify({"error": "validation_error", "message": "缺少 expected_version"}), 400
-        expected_version = int(body.pop("expected_version"))
-        operator = body.pop("operator", "api")
-        after = employee_service.update_employee(emp_no, body, operator=operator,
+        expected_version = data.pop("expected_version")
+        after = employee_service.update_employee(emp_no, data, operator=actor,
                                                  expected_version=expected_version)
         return jsonify({"emp_no": emp_no, "status": "accepted", "after": after})
 
     @app.delete("/api/employees/<emp_no>")
     def delete_employee(emp_no):
-        body = request.get_json(silent=True) or {}
-        operator = body.get("operator", "api") if isinstance(body, dict) else "api"
-        after = employee_service.delete_employee(emp_no, operator=operator)
+        data = body(optional=True)
+        if set(data) - {"expected_version"}:
+            raise ValidationError("只接受 expected_version")
+        after = employee_service.delete_employee(emp_no, operator=actor, expected_version=data.get("expected_version"))
         return jsonify({"emp_no": emp_no, "status": "deleted", "after": after})
 
     @app.post("/api/employees/<emp_no>/restore")
     def restore_employee(emp_no):
-        body = request.get_json(silent=True) or {}
-        operator = body.get("operator", "api") if isinstance(body, dict) else "api"
-        after = employee_service.restore_employee(emp_no, operator=operator)
+        data = body(optional=True)
+        if set(data) - {"expected_version"}:
+            raise ValidationError("只接受 expected_version")
+        after = employee_service.restore_employee(emp_no, operator=actor, expected_version=data.get("expected_version"))
         return jsonify({"emp_no": emp_no, "status": "restored", "after": after})
 
     @app.get("/api/employees/<emp_no>/salary-changes")
@@ -136,13 +161,13 @@ def create_app() -> Flask:
             with conn.cursor() as cur:
                 cur.execute(
                     "SELECT change_id, emp_no, old_salary, new_salary, changed_at, operator "
-                    "FROM salary_changes WHERE emp_no=%s ORDER BY changed_at DESC",
+                    "FROM salary_changes WHERE emp_no=%s ORDER BY changed_at DESC, change_id DESC",
                     (emp_no,),
                 )
                 rows = cur.fetchall()
         for r in rows:
-            r["old_salary"] = float(r["old_salary"])
-            r["new_salary"] = float(r["new_salary"])
+            r["old_salary"] = format(r["old_salary"], ".2f")
+            r["new_salary"] = format(r["new_salary"], ".2f")
         return jsonify({"emp_no": emp_no, "items": rows})
 
     # ---------------- 运维 / 演示 ----------------
@@ -165,4 +190,4 @@ app = create_app()
 
 
 if __name__ == "__main__":
-    app.run(host="127.0.0.1", port=5000, debug=False)
+    app.run(host="127.0.0.1", port=int(os.getenv("STAFF_HTTP_PORT", "5051")), debug=False)

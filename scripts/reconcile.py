@@ -24,8 +24,8 @@ def main():
     if reconcile.is_clean(report):
         print("RESULT: CLEAN ✔ 两库一致")
         sys.exit(0)
-    print("RESULT: DIRTY ✘ 存在差异")
-    sys.exit(1)
+    print(f"RESULT: {report['state']} ✘ 未达到静默一致")
+    sys.exit(2 if report["state"] == "SYNCING" else 1)
 
 
 if __name__ == "__main__":

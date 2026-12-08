@@ -10,10 +10,11 @@ def connect():
     """打开一个新连接（autocommit=False，由调用方控制事务）。"""
     return pymysql.connect(
         host=config.MYSQL["host"], port=config.MYSQL["port"],
-        user=config.MYSQL["user"], password=config.MYSQL["password"],
+        user=config.MYSQL["user"], password=config.MYSQL["password"], unix_socket=config.MYSQL["unix_socket"],
         database=config.MYSQL["database"], charset=config.MYSQL["charset"],
         autocommit=False, cursorclass=pymysql.cursors.DictCursor,
         connect_timeout=5, read_timeout=10, write_timeout=10,
+        init_command="SET time_zone = '+00:00'",
     )
 
 

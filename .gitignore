@@ -15,3 +15,6 @@ local-data/
 evidence/**
 !evidence/*/
 !evidence/*/.gitkeep
+
+# Local screenshots may contain account identifiers or personal data.
+.screenshots/

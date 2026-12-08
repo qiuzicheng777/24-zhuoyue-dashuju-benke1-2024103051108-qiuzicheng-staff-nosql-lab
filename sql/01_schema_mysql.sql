@@ -51,11 +51,12 @@ CREATE TABLE IF NOT EXISTS outbox_events (
     status       ENUM('PENDING','DONE','FAILED') NOT NULL DEFAULT 'PENDING' COMMENT '投递状态',
     retry_count  INT          NOT NULL DEFAULT 0 COMMENT '重试次数',
     last_error   TEXT         DEFAULT NULL COMMENT '最近一次错误',
-    created_at   DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
-    available_at DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '可投递时间（用于退避重试）',
+    created_at   DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6) COMMENT '创建时间 UTC',
+    available_at DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6) COMMENT '可投递时间 UTC',
+    completed_at DATETIME(6) DEFAULT NULL COMMENT '完成投影 UTC',
     PRIMARY KEY (event_id),
     KEY idx_status_event (status, event_id),
-    KEY idx_aggregate (aggregate_id)
+    KEY idx_aggregate_event (aggregate_id, event_id, status)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='事务性发件箱（Outbox）事件表';
 
 -- 权威工号序列：单行，原子自增（LAST_INSERT_ID 技巧），并发安全
