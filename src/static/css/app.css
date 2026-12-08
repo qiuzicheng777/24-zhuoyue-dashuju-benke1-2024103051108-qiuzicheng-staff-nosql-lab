@@ -555,11 +555,11 @@ code {
   display: flex;
   flex-direction: column;
   gap: 5px;
-  min-width: 150px;
+  min-width: 132px;
 }
 
 .filter-field-sm {
-  min-width: 128px;
+  min-width: 112px;
 }
 
 .filter-field label {
@@ -675,6 +675,11 @@ code {
 .data-table.compact tbody td {
   padding: 9px 10px;
   font-size: 12px;
+}
+
+.data-table code,
+.data-table td.mono {
+  white-space: nowrap;
 }
 
 .data-table tbody tr:hover {
