@@ -110,15 +110,7 @@ def main():
         procs = []
 
         def cleanup(*_):
-            for proc in reversed(procs):
-                if proc.poll() is None:
-                    proc.terminate()
-            for proc in reversed(procs):
-                try:
-                    proc.wait(timeout=10)
-                except sp.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
+            # A single finally block shuts down children in dependency order.
             raise SystemExit(0)
 
         signal.signal(signal.SIGINT, cleanup)
@@ -219,7 +211,7 @@ def main():
                 if proc.poll() is None:
                     proc.terminate()
                     try:
-                        proc.wait(timeout=10)
+                        proc.wait(timeout=5)
                     except sp.TimeoutExpired:
                         proc.kill()
                         proc.wait()

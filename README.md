@@ -5,9 +5,12 @@
 - [架构与指导书七条路径](docs/architecture.md)
 - [后端隔离验收报告及需求矩阵](docs/test-report.md)
 - [前端与真实浏览器验收记录](docs/frontend-acceptance.md)
+- [最终验收与 Gemini 资料索引](docs/final-handoff.md)
 - [环境验收](docs/environment-results-20261208.md)
 
 ## 从空环境启动
+
+隔离演示及回归脚本默认用于 Apple Silicon macOS：需要 Homebrew 的 MySQL 8.0 和 MongoDB 可执行文件，默认路径为 `/opt/homebrew/opt/mysql@8.0/bin/mysqld` 和 `/opt/homebrew/bin/mongod`。Node.js 仅用于前端状态单测，不是 Web 运行依赖。
 
 1. 在 TRAE 打开本目录；从内置终端使用 Python 3.12 的 `.venv`，已有环境不重复安装。空环境才执行 `python3.12 -m venv .venv` 和 `.venv/bin/python -m pip install -r requirements.txt`。
 2. 使用 MySQL 8.0（InnoDB、`utf8mb4`）及本机 MongoDB。本轮实测 MongoDB 8.0；单文档更新管道和报表 `$unionWith` 需要 MongoDB ≥4.4，无需 MongoDB 副本集。仅在本机使用，不监听公网。
@@ -65,13 +68,13 @@
 
 | 范围 | 后端/架构验收 | 前端/浏览器验收 |
 |---|---|---|
-| A1–A6（单向最终一致、事务性 Outbox、权威发号） | PASS | PASS（页面只读对账与同步监控可见） |
+| A1–A6（单向最终一致、事务性 Outbox、权威发号） | PASS | 只读页面流程已有浏览器记录；事务和保序依据后端验收 |
 | F1–F7（列表分页、弹性档案、增改调岗调薪、409 冲突、离职/软删/恢复、统计、对账） | PASS | PASS（独立联调环境真实浏览器 9 项全通） |
-| N1–N4（并发发号、万级索引查询、异步延迟、600 秒停机恢复） | PASS | 不涉及前端改动，沿用已验收结果 |
+| N1–N4（并发发号、万级索引查询、异步延迟、600 秒停机恢复） | PASS | 核心证据沿用原后端；不等于真实浏览器性能测试 |
 
-两个验收命令自动启动**独立临时实例**：MySQL 仅用 Unix socket，MongoDB 仅用临时回环端口；随机库名、双库标记且不会使用业务账户。N4 至少需要 600 秒。运行期间不必关现有数据库或 Worker。造数、计数器及重建脚本在普通业务配置下直接拒绝，不要绕过。遇到 `OUTBOX_FAILED`，先确认事件和故障原因、停 Worker，再用 `scripts/replay_failed.py --target <库名> --event-id <事件号> --confirm-replay <相同事件号>` 单条重新入队，然后启动 Worker；不手工修改批次状态。
+核心、N4 和 Web 接口回归均使用**独立临时实例**：MySQL 仅用 Unix socket，MongoDB 仅用临时回环端口；随机库名、双库标记且不会使用业务账户。N4 至少需要 600 秒。运行期间不必关现有数据库或 Worker。造数、计数器及重建脚本在普通业务配置下直接拒绝，不要绕过。遇到 `OUTBOX_FAILED`，先确认事件和故障原因、停 Worker，再用 `scripts/replay_failed.py --target <库名> --event-id <事件号> --confirm-replay <相同事件号>` 单条重新入队，然后启动 Worker；不手工修改批次状态。
 
 ## 交付
 
 已完成：后端核心与隔离验收、正式前端页面、真实浏览器联调验收及脱敏运行截图（本地保存在 `evidence/browser/`）。  
-待补：GitHub 仓库链接、源码压缩包、个人电子报告和按教师最新口径统一打包（名称 `学号+姓名`）。源码仓库及压缩包不得包含 `.env`、`local-data/`、`.venv/`、未脱敏证据或真实员工数据。公开前确认 Git 元数据中的个人信息，不在本项目自动创建、公开或推送仓库。
+待补：GitHub 仓库链接、源码压缩包、个人电子报告、足够的真实智能体开发过程截图和按教师最新口径统一打包（名称 `学号+姓名`）。源码仓库及压缩包不得包含 `.env`、`local-data/`、`.venv/`、未脱敏证据或真实员工数据。公开前确认 Git 元数据中的个人信息，不在本项目自动创建、公开或推送仓库。
