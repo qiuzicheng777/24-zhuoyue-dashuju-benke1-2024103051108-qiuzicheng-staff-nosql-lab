@@ -43,7 +43,7 @@ def require_isolated():
     if not (ISOLATED and name and re.fullmatch(r"stafftest_[0-9a-f]{16}", name)
             and token and re.fullmatch(r"[0-9a-f]{32}", token)
             and MYSQL["database"] == MONGODB_DATABASE == name
-            and re.fullmatch(r"/private/tmp/stafftest\.[A-Za-z0-9]+/mysql\.sock", socket)
+            and re.fullmatch(r"/private/tmp/stafftest\.[A-Za-z0-9_]+/mysql\.sock", socket)
             and re.fullmatch(r"mongodb://127\.0\.0\.1:[0-9]+/\?directConnection=true", MONGODB_URI)
             and ":27017/" not in MONGODB_URI):
         raise RuntimeError("Only a provisioned isolated fixture is allowed; staff_lab is not a test target")

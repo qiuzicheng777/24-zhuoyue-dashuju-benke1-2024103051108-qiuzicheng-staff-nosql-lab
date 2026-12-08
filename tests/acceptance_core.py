@@ -148,7 +148,7 @@ def exercise_schema():
     save("schemas.json",{"mysql_tables":meta,"mysql_indexes":idx,"mongo_indexes":{n:DB[n].index_information()
          for n in ("employees","dept_stats","operation_logs","emp_no_counter")}})
     # Also exercise the shipped JS installer against the same isolated server.
-    r=sp.run(["/opt/homebrew/bin/mongosh","--norc","--quiet",config.MONGODB_URI.replace("/?","/"+config.MONGODB_DATABASE+"/?"),
+    r=sp.run(["/opt/homebrew/bin/mongosh","--norc","--quiet",config.MONGODB_URI.replace("/?","/"+config.MONGODB_DATABASE+"?"),
               "sql/02_indexes_mongo.js"],capture_output=True,text=True,timeout=20,
              env=dict(os.environ,HOME=str(E),MONGOSH_DISABLE_TELEMETRY="1"))
     assert r.returncode==0,r.stderr
