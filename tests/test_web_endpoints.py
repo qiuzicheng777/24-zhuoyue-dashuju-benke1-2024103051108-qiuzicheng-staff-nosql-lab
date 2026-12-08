@@ -34,9 +34,11 @@ def wait_for(process, action, seconds=25):
 
 def run_assertions():
     from scripts.apply_schema import apply
+    from src import config
     from src.app import create_app
     from src.services import projection as p
 
+    config.require_isolated()
     apply()
     app = create_app()
     cli = app.test_client()
@@ -101,6 +103,8 @@ def run_assertions():
     assert cli.get("/api/operation-logs?limit=0").status_code == 400
     assert cli.get("/api/operation-logs?limit=101").status_code == 400
     assert cli.get("/api/operation-logs?limit=abc").status_code == 400
+    assert cli.post("/api/reconcile").status_code == 405
+    assert cli.post("/api/operation-logs").status_code == 405
 
     print("PASS web_and_api_regression: /, /static/*, /api/info, /api/reconcile, /api/operation-logs", flush=True)
 

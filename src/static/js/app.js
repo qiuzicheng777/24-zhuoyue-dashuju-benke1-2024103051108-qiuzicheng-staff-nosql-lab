@@ -28,6 +28,11 @@
     editingOriginal: null,
     confirmAction: null,
     asyncPollTimer: null,
+    pollTicket: 0,
+    listTicket: 0,
+    editTicket: 0,
+    editSubmitting: false,
+    originalProjects: new WeakMap(),
   };
 
   const ACTION_LABELS = {
@@ -217,17 +222,24 @@
     $("asyncBannerText").textContent = hintText || "变更已写入 MySQL 权威库并生成 Outbox 事件，正在等待 Worker 异步投影至 MongoDB…";
     $("asyncBanner").classList.remove("hidden");
 
+    const ticket = ++state.pollTicket;
     let attempts = 0;
     const poll = async () => {
       attempts += 1;
       const status = await refreshOutboxStatus();
-      if (status && status.pending === 0) {
+      if (ticket !== state.pollTicket) return;
+      if (status && status.failed > 0) {
+        $("asyncBannerText").textContent = "权威库已提交，但队列含失败事件，不能确认本次投影完成。请查看同步与对账。";
+        await refreshActiveViewAfterWrite();
+        return;
+      }
+      if (status && status.pending === 0 && status.failed === 0) {
         $("asyncBanner").classList.add("hidden");
         await refreshActiveViewAfterWrite();
         return;
       }
       if (attempts >= 12) {
-        $("asyncBannerText").textContent = "权威库已提交成功，当前仍有待投递事件（请确认 Outbox Worker 正在运行），可稍后点击右侧立即刷新。";
+        $("asyncBannerText").textContent = "权威库已提交，尚未确认投影完成。请检查 Worker 和同步状态后刷新。";
         await refreshActiveViewAfterWrite();
         return;
       }
@@ -283,6 +295,7 @@
 
   // ---------------- 员工列表（F1） ----------------
   async function loadEmployees() {
+    const ticket = ++state.listTicket;
     const tbody = $("employeeTbody");
     const errBox = $("filterError");
     errBox.classList.add("hidden");
@@ -301,11 +314,13 @@
 
     try {
       const data = await apiRequest(`/api/employees?${params.toString()}`);
+      if (ticket !== state.listTicket) return;
       state.listData = data;
       $("kpiMatched").textContent = data.total;
       renderEmployeeTable(data);
       renderPagination(data);
     } catch (err) {
+      if (ticket !== state.listTicket) return;
       errBox.textContent = `筛选查询失败：${err.message}`;
       errBox.classList.remove("hidden");
       tbody.innerHTML = `<tr><td colspan="8" class="table-placeholder">
@@ -353,15 +368,15 @@
         : `<button type="button" class="emp-link" data-action="detail" data-emp="${empNo}">${empNo}</button>`;
 
       const actionsHtml = deleted
-        ? `<button type="button" class="link-action success" data-action="restore" data-emp="${empNo}" data-ver="${item.version}" data-name="${name}">恢复记录</button>`
+        ? `<button type="button" class="link-action success" data-action="restore" data-emp="${empNo}" data-ver="${escapeHtml(item.version)}" data-name="${name}">恢复记录</button>`
         : `
           <button type="button" class="link-action" data-action="detail" data-emp="${empNo}">详情</button>
           <button type="button" class="link-action" data-action="edit" data-emp="${empNo}">编辑</button>
           ${item.status === "active"
-            ? `<button type="button" class="link-action warn" data-action="resign" data-emp="${empNo}" data-ver="${item.version}" data-name="${name}">离职</button>`
-            : `<button type="button" class="link-action success" data-action="reinstate" data-emp="${empNo}" data-ver="${item.version}" data-name="${name}">复职</button>`
+            ? `<button type="button" class="link-action warn" data-action="resign" data-emp="${empNo}" data-ver="${escapeHtml(item.version)}" data-name="${name}">离职</button>`
+            : `<button type="button" class="link-action success" data-action="reinstate" data-emp="${empNo}" data-ver="${escapeHtml(item.version)}" data-name="${name}">复职</button>`
           }
-          <button type="button" class="link-action danger" data-action="delete" data-emp="${empNo}" data-ver="${item.version}" data-name="${name}">软删除</button>
+          <button type="button" class="link-action danger" data-action="delete" data-emp="${empNo}" data-ver="${escapeHtml(item.version)}" data-name="${name}">软删除</button>
         `;
 
       return `
@@ -372,7 +387,7 @@
           <td class="num mono">${formatMoney(item.salary)}</td>
           <td class="mono">${escapeHtml(item.hire_date)}</td>
           <td>${renderStatusBadge(item)}</td>
-          <td><span class="ver-pill mono">v${item.version}</span></td>
+          <td><span class="ver-pill mono">v${escapeHtml(item.version)}</span></td>
           <td><div class="row-actions">${actionsHtml}</div></td>
         </tr>
       `;
@@ -443,12 +458,14 @@
 
     try {
       const emp = await apiRequest(`/api/employees/${encodeURIComponent(empNo)}`);
+      if (state.detailEmpNo !== empNo) return;
       state.detailEmployee = emp;
       $("detailLoading").classList.add("hidden");
       renderDetailContent(emp);
       loadSalaryChanges(empNo);
       loadEmployeeLogs(empNo);
     } catch (err) {
+      if (state.detailEmpNo !== empNo) return;
       $("detailLoading").classList.add("hidden");
       if (silentOn404 && err.status === 404) {
         closeDetailDrawer();
@@ -489,7 +506,7 @@
       </div>
       <div class="info-item">
         <div class="info-item-label">乐观锁版本</div>
-        <div class="info-item-value mono">v${emp.version}</div>
+        <div class="info-item-value mono">v${escapeHtml(emp.version)}</div>
       </div>
     `;
 
@@ -555,6 +572,7 @@
     tbody.innerHTML = `<tr><td colspan="6" class="table-placeholder">正在加载薪资流水…</td></tr>`;
     try {
       const data = await apiRequest(`/api/employees/${encodeURIComponent(empNo)}/salary-changes`);
+      if (state.detailEmpNo !== empNo) return;
       const items = data.items || [];
       if (!items.length) {
         tbody.innerHTML = `<tr><td colspan="6" class="table-placeholder">暂无薪资变更记录</td></tr>`;
@@ -567,7 +585,7 @@
         const diffSign = diffCents > 0 ? "+" : "";
         return `
           <tr>
-            <td class="mono">#${row.change_id}</td>
+            <td class="mono">#${escapeHtml(row.change_id)}</td>
             <td class="num mono">${formatMoney(row.old_salary)}</td>
             <td class="num mono">${formatMoney(row.new_salary)}</td>
             <td class="num mono ${diffClass}">${diffSign}${diffYuan}</td>
@@ -577,6 +595,7 @@
         `;
       }).join("");
     } catch (err) {
+      if (state.detailEmpNo !== empNo) return;
       tbody.innerHTML = `<tr><td colspan="6" class="table-placeholder">加载薪资流水失败：${escapeHtml(err.message)}</td></tr>`;
     }
   }
@@ -605,6 +624,7 @@
     container.innerHTML = `<div class="drawer-state">正在加载操作日志…</div>`;
     try {
       const data = await apiRequest(`/api/operation-logs?emp_no=${encodeURIComponent(empNo)}&limit=30`);
+      if (state.detailEmpNo !== empNo) return;
       const items = data.items || [];
       if (!items.length) {
         container.innerHTML = `<div class="drawer-state">暂无投影操作日志</div>`;
@@ -622,12 +642,13 @@
         </div>
       `).join("");
     } catch (err) {
+      if (state.detailEmpNo !== empNo) return;
       container.innerHTML = `<div class="inline-alert error">加载操作日志失败：${escapeHtml(err.message)}</div>`;
     }
   }
 
   // ---------------- 新增 / 编辑弹窗（F3 + F4 + 409 冲突） ----------------
-  function addProjectRow(name = "", role = "") {
+  function addProjectRow(name = "", role = "", original) {
     const container = $("projectRows");
     const row = document.createElement("div");
     row.className = "project-editor-row";
@@ -637,6 +658,7 @@
       <button type="button" class="btn btn-ghost btn-xs btn-remove-proj" title="移除项目">移除</button>
     `;
     row.querySelector(".btn-remove-proj").addEventListener("click", () => row.remove());
+    state.originalProjects.set(row, { name, role, original });
     container.appendChild(row);
   }
 
@@ -647,6 +669,9 @@
   }
 
   function openCreateModal() {
+    if (state.editSubmitting) return;
+    ++state.editTicket;
+    $("btnSubmitEmployee").disabled = false;
     state.modalMode = "create";
     state.editingEmpNo = null;
     state.editingVersion = null;
@@ -676,6 +701,7 @@
   }
 
   async function openEditModal(empNo) {
+    if (state.editSubmitting) return;
     state.modalMode = "edit";
     state.editingEmpNo = empNo;
     resetModalBanners();
@@ -692,9 +718,18 @@
   }
 
   async function populateEditForm(empNo) {
+    if (state.editSubmitting) return;
+    const ticket = ++state.editTicket;
+    const isCurrent = () => ticket === state.editTicket &&
+      state.modalMode === "edit" && state.editingEmpNo === empNo;
+    state.editingVersion = null;
+    state.editingOriginal = null;
+    $("btnSubmitEmployee").disabled = true;
+    $("modalVersionText").textContent = "加载中…";
     resetModalBanners();
     try {
       const emp = await apiRequest(`/api/employees/${encodeURIComponent(empNo)}`);
+      if (!isCurrent()) return;
       state.editingVersion = emp.version;
       state.editingOriginal = emp;
 
@@ -713,18 +748,23 @@
       const projects = Array.isArray(profile.projects) ? profile.projects : [];
       projects.forEach((p) => {
         if (typeof p === "string") {
-          addProjectRow(p, "");
+          addProjectRow(p, "", p);
         } else if (p && typeof p === "object") {
-          addProjectRow(p.name || p.title || "", p.role || p.description || "");
+          addProjectRow(p.name || p.title || "", p.role || p.description || "", p);
         }
       });
+      state.originalProfileForm = JSON.stringify(readProfileControls());
+      $("btnSubmitEmployee").disabled = false;
     } catch (err) {
+      if (!isCurrent()) return;
       $("formErrorBanner").textContent = `加载员工最新信息失败：${err.message}`;
       $("formErrorBanner").classList.remove("hidden");
     }
   }
 
-  function closeEmployeeModal() {
+  function closeEmployeeModal(force = false) {
+    if (state.editSubmitting && force !== true) return;
+    ++state.editTicket;
     $("employeeModalBackdrop").classList.add("hidden");
   }
 
@@ -735,40 +775,49 @@
       .filter(Boolean);
   }
 
+  function readProfileControls() {
+    return {
+      skills: $("fSkills").value,
+      certificates: $("fCertificates").value,
+      projects: Array.from(document.querySelectorAll("#projectRows .project-editor-row"), (row) => [
+        row.querySelector(".proj-name").value.trim(), row.querySelector(".proj-role").value.trim(),
+      ]),
+    };
+  }
+
   function collectProfileFromForm() {
-    const profile = {};
-    const skills = parseCsvList($("fSkills").value);
-    const certificates = parseCsvList($("fCertificates").value);
-    const projects = [];
-
-    document.querySelectorAll("#projectRows .project-editor-row").forEach((row) => {
-      const name = row.querySelector(".proj-name").value.trim();
-      const role = row.querySelector(".proj-role").value.trim();
-      if (name) {
-        const obj = { name };
-        if (role) obj.role = role;
-        projects.push(obj);
+    const form = readProfileControls();
+    const previous = state.modalMode === "edit" ? JSON.parse(state.originalProfileForm) : {};
+    if (state.modalMode === "edit" && JSON.stringify(form) === state.originalProfileForm) return undefined;
+    const profile = { ...(state.editingOriginal?.profile || {}) };
+    for (const key of ["skills", "certificates"]) {
+      if (form[key] !== previous[key]) {
+        const list = parseCsvList(form[key]);
+        if (list.length) profile[key] = list;
+        else delete profile[key];
       }
-    });
-
-    // 保留编辑模式下原有的其他未知扩展字段，避免误删
-    if (state.modalMode === "edit" && state.editingOriginal && state.editingOriginal.profile) {
-      Object.entries(state.editingOriginal.profile).forEach(([k, v]) => {
-        if (!["skills", "projects", "certificates"].includes(k)) {
-          profile[k] = v;
-        }
-      });
     }
-
-    if (skills.length) profile.skills = skills;
-    if (projects.length) profile.projects = projects;
-    if (certificates.length) profile.certificates = certificates;
-
+    if (JSON.stringify(form.projects) !== JSON.stringify(previous.projects)) {
+      const rows = document.querySelectorAll("#projectRows .project-editor-row");
+      const projects = form.projects.flatMap(([name, role], i) => {
+        if (!name) return [];
+        const prior = state.originalProjects.get(rows[i]);
+        if (prior?.original !== undefined && name === prior.name && role === prior.role) return [prior.original];
+        const project = { ...(typeof prior?.original === "object" ? prior.original : {}), name };
+        if (role) project.role = role;
+        else if (prior?.role) { delete project.role; delete project.description; }
+        return [project];
+      });
+      if (projects.length) profile.projects = projects;
+      else delete profile.projects;
+    }
     return Object.keys(profile).length ? profile : null;
   }
 
   async function handleEmployeeSubmit(evt) {
     evt.preventDefault();
+    if (state.editSubmitting || (state.modalMode === "edit" && !state.editingOriginal)) return;
+    state.editSubmitting = true;
     resetModalBanners();
 
     const submitBtn = $("btnSubmitEmployee");
@@ -785,7 +834,7 @@
           profile,
         };
         const res = await apiRequest("/api/employees", { method: "POST", body: payload });
-        closeEmployeeModal();
+        closeEmployeeModal(true);
         showToast(`员工 ${res.emp_no} 已写入权威库，正在异步投影`, "success");
         startAsyncProjectionWatch(`新增员工 ${res.emp_no} 已提交至 MySQL，正在等待 Worker 投影到 MongoDB…`);
       } else {
@@ -801,7 +850,7 @@
           method: "PUT",
           body: payload,
         });
-        closeEmployeeModal();
+        closeEmployeeModal(true);
         showToast(`员工 ${res.emp_no} 修改已提交（版本 v${res.after.version}）`, "success");
         startAsyncProjectionWatch(`员工 ${res.emp_no} 变更已写入 MySQL（v${res.after.version}），正在同步至 MongoDB…`);
       }
@@ -817,6 +866,7 @@
         $("formErrorBanner").classList.remove("hidden");
       }
     } finally {
+      state.editSubmitting = false;
       submitBtn.disabled = false;
     }
   }
@@ -981,7 +1031,7 @@
         <div class="bar-row">
           <div class="bar-row-head">
             <span>${escapeHtml(x.dept_name)} <span class="badge-sub mono">${escapeHtml(x.dept_id)}</span></span>
-            <strong class="mono">${x.count} 人</strong>
+            <strong class="mono">${escapeHtml(x.count)} 人</strong>
           </div>
           <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>
         </div>
@@ -1021,7 +1071,7 @@
         <tr>
           <td class="mono">${escapeHtml(x.dept_id)}</td>
           <td><strong>${escapeHtml(x.dept_name)}</strong></td>
-          <td class="num mono"><strong>${x.count}</strong></td>
+          <td class="num mono"><strong>${escapeHtml(x.count)}</strong></td>
           <td class="num mono">${formatMoney(x.avg_salary)}</td>
           <td class="num mono">${formatMoney(x.max_salary)}</td>
           <td class="num mono">${formatMoney(x.min_salary)}</td>

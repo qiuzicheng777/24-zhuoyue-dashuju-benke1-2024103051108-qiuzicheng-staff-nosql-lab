@@ -13,6 +13,7 @@ import subprocess as sp
 import sys
 import tempfile
 import time
+from urllib.request import ProxyHandler, build_opener
 
 import pymysql
 from pymongo import MongoClient
@@ -94,6 +95,8 @@ def main():
     parser.add_argument("--no-seed", action="store_true", help="不预置初始演示员工")
     args = parser.parse_args()
 
+    if not 1024 <= args.port <= 65535:
+        parser.error("port must be between 1024 and 65535")
     os.umask(0o077)
     ident = token_hex(8)
     name = "stafftest_" + ident
@@ -187,13 +190,29 @@ def main():
 
             worker = sp.Popen([sys.executable, "scripts/run_worker.py"], cwd=ROOT, env=env)
             procs.append(worker)
-            time.sleep(0.8)
 
             web = sp.Popen([sys.executable, "-m", "src.app"], cwd=ROOT, env=env)
             procs.append(web)
 
+            opener = build_opener(ProxyHandler({}))
+            deadline = time.monotonic() + 12
+            while time.monotonic() < deadline:
+                if worker.poll() is not None or web.poll() is not None:
+                    raise RuntimeError("demo Worker or Web exited during startup")
+                try:
+                    with opener.open(f"http://127.0.0.1:{args.port}/api/info", timeout=0.5) as response:
+                        if response.status == 200:
+                            # Allow a bind failure to surface even if the port is already serving HTTP.
+                            time.sleep(0.1)
+                            if web.poll() is not None or worker.poll() is not None:
+                                raise RuntimeError("demo process exited")
+                            break
+                except OSError:
+                    time.sleep(0.1)
+            else:
+                raise RuntimeError("demo HTTP did not become ready")
             print(f"DEMO_ENV_READY http://127.0.0.1:{args.port} db={name} mongo_port={mongo_port}", flush=True)
-            web.wait()
+            return web.wait()
         finally:
             log_file.close()
             for proc in reversed(procs):
