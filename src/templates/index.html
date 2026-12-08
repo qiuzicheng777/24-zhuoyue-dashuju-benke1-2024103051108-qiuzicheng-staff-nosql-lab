@@ -1,0 +1,602 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>员工信息管理系统 · HR 管理后台</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css') }}">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- 深蓝色侧边栏 -->
+    <aside class="sidebar" aria-label="主导航">
+      <div class="sidebar-brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="7" height="7" rx="1.5"></rect>
+            <rect x="14" y="3" width="7" height="7" rx="1.5"></rect>
+            <rect x="3" y="14" width="7" height="7" rx="1.5"></rect>
+            <path d="M14 17.5h7M17.5 14v7"></path>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <div class="brand-title">员工信息管理系统</div>
+          <div class="brand-subtitle">MySQL · Outbox · MongoDB</div>
+        </div>
+      </div>
+
+      <nav class="sidebar-nav">
+        <div class="nav-group-label">人事管理</div>
+        <button type="button" class="nav-item active" data-view="employees">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path>
+            <circle cx="9" cy="7" r="4"></circle>
+            <path d="M23 21v-2a4 4 0 0 0-3-3.87"></path>
+            <path d="M16 3.13a4 4 0 0 1 0 7.75"></path>
+          </svg>
+          <span>员工档案管理</span>
+        </button>
+
+        <button type="button" class="nav-item" data-view="stats">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="18" y1="20" x2="18" y2="10"></line>
+            <line x1="12" y1="20" x2="12" y2="4"></line>
+            <line x1="6" y1="20" x2="6" y2="14"></line>
+          </svg>
+          <span>部门薪资统计</span>
+        </button>
+
+        <div class="nav-group-label">数据治理</div>
+        <button type="button" class="nav-item" data-view="sync">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="23 4 23 10 17 10"></polyline>
+            <polyline points="1 20 1 14 7 14"></polyline>
+            <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
+          </svg>
+          <span>同步与对账监控</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="sync-widget" id="sidebarSyncWidget" title="点击查看同步与对账详情">
+          <div class="sync-widget-header">
+            <span class="status-dot" id="sidebarSyncDot"></span>
+            <span class="sync-widget-title" id="sidebarSyncTitle">同步状态检测中</span>
+          </div>
+          <div class="sync-widget-metrics">
+            <div><span class="metric-k">待投递</span><strong class="mono" id="sbPending">-</strong></div>
+            <div><span class="metric-k">已完成</span><strong class="mono" id="sbDone">-</strong></div>
+            <div><span class="metric-k">失败</span><strong class="mono" id="sbFailed">-</strong></div>
+          </div>
+        </div>
+        <div class="sidebar-meta">
+          <span>本地演示身份：<code>local-demo</code></span>
+        </div>
+      </div>
+    </aside>
+
+    <!-- 主内容区域 -->
+    <div class="main-area">
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 class="page-title" id="pageTitle">员工档案管理</h1>
+          <span class="source-pill" id="pageSourcePill">读源：MongoDB 宽表 · 写源：MySQL 权威库</span>
+        </div>
+        <div class="topbar-right">
+          <button type="button" class="outbox-pill" id="topbarOutboxBtn" title="点击刷新 Outbox 投递状态">
+            <span class="status-dot" id="topbarSyncDot"></span>
+            <span id="topbarOutboxText">Outbox 加载中…</span>
+          </button>
+          <button type="button" class="btn btn-primary" id="btnOpenCreate">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="12" y1="5" x2="12" y2="19"></line>
+              <line x1="5" y1="12" x2="19" y2="12"></line>
+            </svg>
+            <span>新增员工</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- 全局异步同步提示横幅 -->
+      <div class="async-banner hidden" id="asyncBanner" role="status">
+        <div class="async-banner-inner">
+          <span class="spinner-sm" aria-hidden="true"></span>
+          <span id="asyncBannerText">变更已写入 MySQL 权威库并生成 Outbox 事件，正在等待 Worker 异步投影至 MongoDB…</span>
+        </div>
+        <button type="button" class="btn btn-ghost btn-xs" id="btnAsyncRefreshNow">立即刷新</button>
+      </div>
+
+      <main class="content">
+        <!-- ==================== 视图 1：员工管理 ==================== -->
+        <section class="view-section active" id="view-employees">
+          <!-- KPI 概览卡 -->
+          <div class="kpi-grid">
+            <div class="kpi-card">
+              <div class="kpi-label">当前筛选匹配</div>
+              <div class="kpi-value mono" id="kpiMatched">-</div>
+              <div class="kpi-sub">MongoDB 列表条件计数</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">全公司在职人数</div>
+              <div class="kpi-value mono" id="kpiActiveTotal">-</div>
+              <div class="kpi-sub">未软删除且状态为在职</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">组织部门数</div>
+              <div class="kpi-value mono" id="kpiDeptCount">-</div>
+              <div class="kpi-sub">MySQL 权威部门主数据</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">Outbox 队列状态</div>
+              <div class="kpi-value mono" id="kpiOutboxSummary">-</div>
+              <div class="kpi-sub" id="kpiOutboxSub">单向最终一致异步投影</div>
+            </div>
+          </div>
+
+          <!-- 组合筛选栏 -->
+          <div class="card filter-card">
+            <form id="filterForm" class="filter-bar" autocomplete="off">
+              <div class="filter-field">
+                <label for="filterDept">所属部门</label>
+                <select id="filterDept" name="dept_id">
+                  <option value="">全部部门</option>
+                </select>
+              </div>
+              <div class="filter-field">
+                <label for="filterHireFrom">入职日期（起）</label>
+                <input type="date" id="filterHireFrom" name="hire_from">
+              </div>
+              <div class="filter-field">
+                <label for="filterHireTo">入职日期（止）</label>
+                <input type="date" id="filterHireTo" name="hire_to">
+              </div>
+              <div class="filter-field">
+                <label for="filterSortDesc">工号排序</label>
+                <select id="filterSortDesc" name="desc">
+                  <option value="0">工号升序（A → Z）</option>
+                  <option value="1">工号降序（Z → A）</option>
+                </select>
+              </div>
+              <div class="filter-field filter-field-sm">
+                <label for="filterPageSize">每页条数</label>
+                <select id="filterPageSize" name="size">
+                  <option value="10">10 条</option>
+                  <option value="20" selected>20 条（默认）</option>
+                  <option value="50">50 条</option>
+                  <option value="100">100 条</option>
+                </select>
+              </div>
+              <div class="filter-checkbox">
+                <label class="checkbox-label">
+                  <input type="checkbox" id="filterIncludeDeleted" name="include_deleted">
+                  <span>包含已软删除</span>
+                </label>
+              </div>
+              <div class="filter-actions">
+                <button type="submit" class="btn btn-primary" id="btnFilterApply">查询</button>
+                <button type="button" class="btn btn-secondary" id="btnFilterReset">重置</button>
+                <button type="button" class="btn btn-ghost" id="btnListRefresh" title="重新从接口拉取">刷新</button>
+              </div>
+            </form>
+            <div class="inline-alert error hidden" id="filterError"></div>
+          </div>
+
+          <!-- 员工列表卡片 -->
+          <div class="card table-card">
+            <div class="table-toolbar">
+              <div class="table-meta" id="tableMeta">正在加载员工列表…</div>
+              <div class="table-legend">
+                <span class="badge badge-active">在职</span>
+                <span class="badge badge-resigned">离职</span>
+                <span class="badge badge-deleted">已软删除</span>
+              </div>
+            </div>
+
+            <div class="table-wrap">
+              <table class="data-table" id="employeeTable">
+                <thead>
+                  <tr>
+                    <th style="width: 118px;">工号</th>
+                    <th style="width: 130px;">姓名</th>
+                    <th style="width: 150px;">所属部门</th>
+                    <th class="num" style="width: 130px;">当前薪资（元）</th>
+                    <th style="width: 118px;">入职日期</th>
+                    <th style="width: 145px;">业务状态</th>
+                    <th style="width: 72px;">版本</th>
+                    <th class="actions-col" style="width: 240px;">操作</th>
+                  </tr>
+                </thead>
+                <tbody id="employeeTbody">
+                  <tr>
+                    <td colspan="8" class="table-placeholder">正在加载数据…</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <!-- 分页条 -->
+            <div class="pagination-bar" id="paginationBar">
+              <div class="pagination-info" id="paginationInfo">第 1 / 1 页</div>
+              <div class="pagination-controls" id="paginationControls"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== 视图 2：部门薪资统计 ==================== -->
+        <section class="view-section" id="view-stats">
+          <div class="card stats-header-card">
+            <div class="stats-header-left">
+              <h2>部门在职与薪资统计</h2>
+              <p class="muted-text">统计口径：仅纳入<strong>未软删除且在职</strong>员工，按在职人数降序排列。所有统计查询均直接读取 MongoDB，不依赖 MySQL 在线。</p>
+            </div>
+            <div class="stats-header-right">
+              <div class="segmented" role="tablist" aria-label="统计数据源切换">
+                <button type="button" class="seg-btn active" data-stats-mode="materialized">物化统计</button>
+                <button type="button" class="seg-btn" data-stats-mode="realtime">实时聚合</button>
+                <button type="button" class="seg-btn" data-stats-mode="compare">一致性核对</button>
+              </div>
+              <button type="button" class="btn btn-secondary" id="btnRefreshStats">刷新统计</button>
+            </div>
+          </div>
+
+          <div class="kpi-grid" id="statsKpiGrid">
+            <div class="kpi-card">
+              <div class="kpi-label">统计在职总人数</div>
+              <div class="kpi-value mono" id="stTotalActive">-</div>
+              <div class="kpi-sub" id="stSourceLabel">来源：MongoDB dept_stats</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">最高部门均薪</div>
+              <div class="kpi-value mono" id="stTopAvg">-</div>
+              <div class="kpi-sub" id="stTopAvgDept">-</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">全公司最高薪资</div>
+              <div class="kpi-value mono" id="stGlobalMax">-</div>
+              <div class="kpi-sub">在职员工峰值</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">全公司最低薪资</div>
+              <div class="kpi-value mono" id="stGlobalMin">-</div>
+              <div class="kpi-sub">在职员工底值</div>
+            </div>
+          </div>
+
+          <div class="inline-alert hidden" id="statsCompareBanner"></div>
+
+          <div class="stats-layout">
+            <div class="card">
+              <div class="card-header">
+                <h3>各部门在职人数分布</h3>
+                <span class="muted-text" id="statsRefreshedHint">-</span>
+              </div>
+              <div class="bar-chart" id="deptCountChart"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h3>各部门平均薪资对比（元）</h3>
+                <span class="muted-text">Decimal128 定点精度</span>
+              </div>
+              <div class="bar-chart" id="deptSalaryChart"></div>
+            </div>
+          </div>
+
+          <div class="card table-card">
+            <div class="table-toolbar">
+              <div class="table-meta">部门统计明细（含 0 人部门补零）</div>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th style="width: 110px;">部门编号</th>
+                    <th>部门名称</th>
+                    <th class="num" style="width: 110px;">在职人数</th>
+                    <th class="num" style="width: 140px;">平均薪资（元）</th>
+                    <th class="num" style="width: 140px;">最高薪资（元）</th>
+                    <th class="num" style="width: 140px;">最低薪资（元）</th>
+                    <th style="width: 190px;" id="statsExtraColHead">刷新时间 / 核对结果</th>
+                  </tr>
+                </thead>
+                <tbody id="statsTbody">
+                  <tr><td colspan="7" class="table-placeholder">正在加载统计数据…</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== 视图 3：同步与对账监控 ==================== -->
+        <section class="view-section" id="view-sync">
+          <div class="arch-strip">
+            <div class="arch-node">
+              <div class="arch-badge">权威写入库</div>
+              <div class="arch-title">MySQL 8.0 (InnoDB)</div>
+              <div class="arch-desc">员工主档、薪资流水、序列发号与 Outbox 事件同事务提交</div>
+            </div>
+            <div class="arch-arrow" aria-hidden="true">→</div>
+            <div class="arch-node">
+              <div class="arch-badge">单向异步投影</div>
+              <div class="arch-title">单实例 Outbox Worker</div>
+              <div class="arch-desc">会话锁 + 同工号保序 + 幂等版本守卫 + 指数退避重试</div>
+            </div>
+            <div class="arch-arrow" aria-hidden="true">→</div>
+            <div class="arch-node">
+              <div class="arch-badge">派生读库</div>
+              <div class="arch-title">MongoDB 宽表与统计</div>
+              <div class="arch-desc">员工列表/弹性档案、物化部门统计、30 天 TTL 审计日志</div>
+            </div>
+          </div>
+
+          <div class="card reconcile-card">
+            <div class="card-header">
+              <div>
+                <h2>双库只读对账报告</h2>
+                <p class="muted-text">只读核对 MySQL 权威快照与 MongoDB 派生集合，绝不自动改写或反向同步业务数据。</p>
+              </div>
+              <div class="reconcile-actions">
+                <span class="reconcile-state-badge" id="reconcileStateBadge">检测中</span>
+                <button type="button" class="btn btn-primary" id="btnRunReconcile">立即对账</button>
+              </div>
+            </div>
+
+            <div class="kpi-grid kpi-grid-compact">
+              <div class="kpi-card">
+                <div class="kpi-label">MySQL 权威员工数</div>
+                <div class="kpi-value mono" id="recMysqlCount">-</div>
+                <div class="kpi-sub">含已软删除记录</div>
+              </div>
+              <div class="kpi-card">
+                <div class="kpi-label">MongoDB 派生文档数</div>
+                <div class="kpi-value mono" id="recMongoCount">-</div>
+                <div class="kpi-sub">employees 集合总文档</div>
+              </div>
+              <div class="kpi-card">
+                <div class="kpi-label">差异记录总数</div>
+                <div class="kpi-value mono" id="recDiffTotal">-</div>
+                <div class="kpi-sub">缺档 / 多档 / 字段 / 薪资 / 状态</div>
+              </div>
+              <div class="kpi-card">
+                <div class="kpi-label">Outbox 事件计数</div>
+                <div class="kpi-value mono" id="recOutboxCounts">-</div>
+                <div class="kpi-sub" id="recWatermarkText">水位：-</div>
+              </div>
+            </div>
+
+            <div class="diff-grid" id="reconcileDiffGrid"></div>
+          </div>
+
+          <div class="card table-card">
+            <div class="table-toolbar">
+              <div class="table-meta">最近投影操作审计日志（MongoDB <code>operation_logs</code>，保留 30 天）</div>
+              <button type="button" class="btn btn-ghost btn-xs" id="btnRefreshLogs">刷新日志</button>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th style="width: 115px;">工号</th>
+                    <th style="width: 110px;">动作</th>
+                    <th style="width: 110px;">演示操作者</th>
+                    <th>变更摘要</th>
+                    <th style="width: 185px;">事件时间</th>
+                  </tr>
+                </thead>
+                <tbody id="globalLogsTbody">
+                  <tr><td colspan="5" class="table-placeholder">正在加载操作日志…</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- ==================== 右侧详情抽屉 ==================== -->
+  <div class="drawer-backdrop hidden" id="detailBackdrop"></div>
+  <aside class="drawer hidden" id="detailDrawer" aria-label="员工详情抽屉">
+    <div class="drawer-header">
+      <div>
+        <div class="drawer-title-row">
+          <h2 id="detailName">员工详情</h2>
+          <span class="mono emp-tag" id="detailEmpNo">-</span>
+          <span class="badge" id="detailStatusBadge">-</span>
+        </div>
+        <div class="drawer-sub" id="detailSubMeta">-</div>
+      </div>
+      <button type="button" class="icon-btn" id="btnCloseDetail" aria-label="关闭详情">✕</button>
+    </div>
+
+    <div class="drawer-tabs" role="tablist">
+      <button type="button" class="tab-btn active" data-detail-tab="profile">主档与弹性档案</button>
+      <button type="button" class="tab-btn" data-detail-tab="salary">薪资变更流水</button>
+      <button type="button" class="tab-btn" data-detail-tab="logs">投影操作日志</button>
+    </div>
+
+    <div class="drawer-body">
+      <div id="detailLoading" class="drawer-state hidden">正在加载员工详情…</div>
+      <div id="detailError" class="inline-alert error hidden"></div>
+
+      <!-- Tab 1：主档与弹性档案 -->
+      <div class="tab-pane active" id="detail-tab-profile">
+        <div class="info-grid" id="detailInfoGrid"></div>
+
+        <div class="profile-section">
+          <div class="section-heading">
+            <h3>弹性档案</h3>
+            <span class="muted-text">权威源：MySQL JSON · 展示源：MongoDB 文档（自动忽略空字段）</span>
+          </div>
+
+          <div class="profile-block">
+            <div class="profile-block-title">专业技能（skills）</div>
+            <div id="detailSkills" class="tag-list"></div>
+          </div>
+
+          <div class="profile-block">
+            <div class="profile-block-title">项目经历（projects）</div>
+            <div id="detailProjects" class="project-list"></div>
+          </div>
+
+          <div class="profile-block">
+            <div class="profile-block-title">资质证书（certificates）</div>
+            <div id="detailCertificates" class="tag-list"></div>
+          </div>
+
+          <div class="profile-block hidden" id="detailExtraProfileBlock">
+            <div class="profile-block-title">其他扩展字段</div>
+            <div id="detailExtraProfile" class="extra-kv-list"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 2：薪资变更流水 -->
+      <div class="tab-pane" id="detail-tab-salary">
+        <div class="pane-hint">数据来源：MySQL 权威库 <code>salary_changes</code>，金额采用两位小数定点字符串展示。</div>
+        <div class="table-wrap">
+          <table class="data-table compact">
+            <thead>
+              <tr>
+                <th style="width: 72px;">流水号</th>
+                <th class="num">变更前</th>
+                <th class="num">变更后</th>
+                <th class="num">变动差额</th>
+                <th>操作者</th>
+                <th style="width: 155px;">变更时间</th>
+              </tr>
+            </thead>
+            <tbody id="detailSalaryTbody">
+              <tr><td colspan="6" class="table-placeholder">加载中…</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Tab 3：投影操作日志 -->
+      <div class="tab-pane" id="detail-tab-logs">
+        <div class="pane-hint">数据来源：MongoDB 派生库 <code>operation_logs</code>（单向投影生成，30 天 TTL 保留）。</div>
+        <div id="detailLogsList" class="timeline-list"></div>
+      </div>
+    </div>
+
+    <div class="drawer-footer" id="detailFooter">
+      <button type="button" class="btn btn-primary" id="btnDetailEdit">编辑 / 调岗 / 调薪</button>
+      <button type="button" class="btn btn-secondary" id="btnDetailToggleStatus">办理离职</button>
+      <button type="button" class="btn btn-danger-outline" id="btnDetailDelete">软删除</button>
+    </div>
+  </aside>
+
+  <!-- ==================== 新增 / 编辑员工弹窗 ==================== -->
+  <div class="modal-backdrop hidden" id="employeeModalBackdrop">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="employeeModalTitle">
+      <div class="modal-header">
+        <div>
+          <h2 id="employeeModalTitle">新增员工</h2>
+          <div class="modal-sub" id="employeeModalSub">写入 MySQL 权威库并在同一事务中生成 Outbox 事件</div>
+        </div>
+        <button type="button" class="icon-btn" id="btnCloseModal" aria-label="关闭弹窗">✕</button>
+      </div>
+
+      <form id="employeeForm" novalidate>
+        <div class="modal-body">
+          <!-- 409 版本冲突专用横幅 -->
+          <div class="conflict-banner hidden" id="conflictBanner" role="alert">
+            <div class="conflict-banner-body">
+              <strong>检测到并发版本冲突（HTTP 409）</strong>
+              <p id="conflictMessage">记录已被其他窗口或操作更新。</p>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" id="btnReloadLatest">加载最新版本数据</button>
+          </div>
+
+          <div class="inline-alert error hidden" id="formErrorBanner" role="alert"></div>
+
+          <div class="form-grid">
+            <div class="form-group">
+              <label for="fName">员工姓名 <span class="req">*</span></label>
+              <input type="text" id="fName" name="name" maxlength="64" required placeholder="例如：林知行">
+            </div>
+
+            <div class="form-group">
+              <label for="fDept">所属部门 <span class="req">*</span></label>
+              <select id="fDept" name="dept_id" required></select>
+            </div>
+
+            <div class="form-group">
+              <label for="fSalary">当前薪资（元） <span class="req">*</span></label>
+              <input type="text" id="fSalary" name="salary" inputmode="decimal" required placeholder="例如：12500.00">
+              <div class="field-hint" id="fSalaryHint">须大于 0，最多两位小数</div>
+            </div>
+
+            <div class="form-group" id="hireDateGroup">
+              <label for="fHireDate">入职日期 <span class="req">*</span></label>
+              <input type="date" id="fHireDate" name="hire_date" required>
+            </div>
+
+            <div class="form-group hidden" id="statusGroup">
+              <label for="fStatus">在职状态 <span class="req">*</span></label>
+              <select id="fStatus" name="status">
+                <option value="active">在职（active）</option>
+                <option value="resigned">离职（resigned）</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="form-divider">弹性档案（可选，留空字段将自动省略）</div>
+
+          <div class="form-group">
+            <label for="fSkills">专业技能（多项用英文或中文逗号分隔）</label>
+            <input type="text" id="fSkills" placeholder="例如：Python, MySQL, MongoDB, Flask">
+          </div>
+
+          <div class="form-group">
+            <label for="fCertificates">资质证书（多项用英文或中文逗号分隔）</label>
+            <input type="text" id="fCertificates" placeholder="例如：软件设计师, MongoDB 认证工程师">
+          </div>
+
+          <div class="form-group">
+            <div class="label-row">
+              <label>项目经历</label>
+              <button type="button" class="btn btn-ghost btn-xs" id="btnAddProjectRow">+ 添加项目</button>
+            </div>
+            <div id="projectRows" class="project-editor-list"></div>
+          </div>
+        </div>
+
+        <div class="modal-footer">
+          <div class="modal-version-pill hidden" id="modalVersionPill">乐观锁版本：<strong class="mono" id="modalVersionText">v1</strong></div>
+          <div class="modal-footer-btns">
+            <button type="button" class="btn btn-secondary" id="btnCancelModal">取消</button>
+            <button type="submit" class="btn btn-primary" id="btnSubmitEmployee">保存提交</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ==================== 确认操作弹窗 ==================== -->
+  <div class="modal-backdrop hidden" id="confirmBackdrop">
+    <div class="modal modal-sm" role="dialog" aria-modal="true" aria-labelledby="confirmTitle">
+      <div class="modal-header">
+        <h2 id="confirmTitle">确认操作</h2>
+        <button type="button" class="icon-btn" id="btnCloseConfirm" aria-label="关闭">✕</button>
+      </div>
+      <div class="modal-body">
+        <p id="confirmMessage" class="confirm-text"></p>
+        <div class="inline-alert error hidden" id="confirmError"></div>
+      </div>
+      <div class="modal-footer">
+        <div class="modal-footer-btns">
+          <button type="button" class="btn btn-secondary" id="btnCancelConfirm">取消</button>
+          <button type="button" class="btn btn-primary" id="btnOkConfirm">确认</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast 通知容器 -->
+  <div class="toast-container" id="toastContainer" aria-live="polite"></div>
+
+  <script src="{{ url_for('static', filename='js/app.js') }}" defer></script>
+</body>
+</html>

@@ -1,14 +1,16 @@
-"""Flask 应用：命令侧 JSON API（写 MySQL + Outbox）+ 查询侧 JSON API（读 MongoDB）。
+"""Flask 应用：正式管理后台页面 + 命令侧 JSON API（写 MySQL + Outbox）+ 查询侧 JSON API（读 MongoDB）。
 
-本轮不开发正式前端页面，仅提供可演示、可测试的 REST 接口；
-请求内绝不直接双写（A1），跨库同步由独立 Worker 完成。
+请求内绝不直接双写（A1），跨库同步由独立 Worker 完成；
+对账与查询接口严格只读，不改变权威库与派生库边界。
 """
-from flask import Flask, jsonify, request
+import datetime as dt
 import os
+
+from flask import Flask, jsonify, render_template, request
 
 from . import db_mysql
 from .errors import ConflictError, NotFoundError, ValidationError
-from .services import employee_service, query_service
+from .services import employee_service, query_service, reconcile
 
 
 def create_app() -> Flask:
@@ -64,13 +66,18 @@ def create_app() -> Flask:
     # Local lab only. Actor is a server-side demo identity, not client supplied.
     actor = "local-demo"
 
-    # ---------------- 根 / 健康 ----------------
+    # ---------------- 根页面与接口摘要 ----------------
     @app.get("/")
     def index():
+        return render_template("index.html")
+
+    @app.get("/api/info")
+    def api_info():
         return jsonify({
             "project": "staff-nosql-lab 项目二：员工信息管理系统",
             "architecture": "MySQL 权威库 + Outbox + MongoDB 派生库（单向最终一致）",
             "endpoints": {
+                "GET  /": "正式人力资源管理后台页面",
                 "GET  /api/employees": "员工列表（分页/筛选/排序，读 Mongo）",
                 "GET  /api/employees/<emp_no>": "员工详情（读 Mongo，未命中回源 MySQL）",
                 "POST /api/employees": "新增员工（写 MySQL + Outbox）",
@@ -82,6 +89,8 @@ def create_app() -> Flask:
                 "GET  /api/departments/stats": "部门统计（物化，读 Mongo）",
                 "GET  /api/departments/stats/realtime": "部门统计（实时聚合，对比用）",
                 "GET  /api/outbox/status": "Outbox 投递状态",
+                "GET  /api/reconcile": "只读双库对账状态与水位",
+                "GET  /api/operation-logs": "操作审计日志（读 Mongo）",
             },
         })
 
@@ -170,7 +179,7 @@ def create_app() -> Flask:
             r["new_salary"] = format(r["new_salary"], ".2f")
         return jsonify({"emp_no": emp_no, "items": rows})
 
-    # ---------------- 运维 / 演示 ----------------
+    # ---------------- 运维 / 对账 / 审计（只读） ----------------
     @app.get("/api/outbox/status")
     def outbox_status():
         with db_mysql.connect() as conn:
@@ -182,6 +191,34 @@ def create_app() -> Flask:
             "done": counts.get("DONE", 0),
             "failed": counts.get("FAILED", 0),
         })
+
+    @app.get("/api/reconcile")
+    def reconcile_status():
+        report = reconcile.run()
+        # 将 MySQL SUM 返回的 Decimal 显式规范为整数，确保标准 JSON 序列化
+        for key in ("watermark_before", "watermark_after"):
+            wm = report.get(key)
+            if isinstance(wm, dict):
+                report[key] = {k: int(v) for k, v in wm.items()}
+        return jsonify(report)
+
+    @app.get("/api/operation-logs")
+    def list_operation_logs():
+        emp_no = request.args.get("emp_no") or None
+        limit = query_int("limit", 20)
+        if not 1 <= limit <= 100:
+            raise ValidationError("limit 必须在 1–100 之间")
+        logs = query_service.operation_logs(emp_no=emp_no, limit=limit)
+        items = []
+        for row in logs:
+            item = dict(row)
+            created = item.get("created_at")
+            if isinstance(created, dt.datetime):
+                if created.tzinfo is None:
+                    created = created.replace(tzinfo=dt.timezone.utc)
+                item["created_at"] = created.astimezone(dt.timezone.utc).isoformat()
+            items.append(item)
+        return jsonify({"items": items, "count": len(items)})
 
     return app
 
