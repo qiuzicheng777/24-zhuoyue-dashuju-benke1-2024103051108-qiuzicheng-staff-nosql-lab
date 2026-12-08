@@ -41,7 +41,7 @@ def passed(label, details=""):
 def query(sql, params=()):
     with db_mysql.connect() as conn,conn.cursor() as c:
         c.execute(sql,params)
-        return c.fetchall()
+        return list(c.fetchall())
 
 
 def event(emp):

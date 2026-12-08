@@ -64,7 +64,7 @@ def get_employee_detail(emp_no):
 
 def department_stats():
     rows=[]
-    for d in db_mongo.dept_stats().find({}).sort([("count",-1),("_id",1)]):
+    for d in db_mongo.dept_stats().find({}, {"refresh_generation": 0}).sort([("count",-1),("_id",1)]):
         d["dept_id"]=d.pop("_id")
         rows.append(d)
     return rows

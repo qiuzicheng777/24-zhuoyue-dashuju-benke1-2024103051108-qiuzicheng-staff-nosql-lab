@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from decimal import Decimal, ROUND_HALF_UP
 
 from bson.decimal128 import Decimal128
+from pymongo import ReturnDocument
 
 from .. import config, db_mongo, db_mysql
 
@@ -64,6 +65,12 @@ def recompute_dept_stats(departments):
     """Recompute from the current MongoDB projection, including a zero count."""
     db = db_mongo.get_db()
     for did, name in departments.items():
+        # Reserve a generation before reading. A delayed writer cannot
+        # publish its old result after another refresh has started.
+        reserved = db.dept_stats.find_one_and_update(
+            {"_id": did}, {"$inc": {"refresh_generation": 1}},
+            upsert=True, return_document=ReturnDocument.AFTER,
+        )["refresh_generation"]
         rows = list(db.employees.aggregate([
             {"$match": {"dept_id": did, "deleted": 0, "status": "active"}},
             {"$group": {"_id": "$dept_id", "count": {"$sum": 1},
@@ -71,11 +78,11 @@ def recompute_dept_stats(departments):
                         "min_salary": {"$min": "$salary"}}},
         ]))
         row = rows[0] if rows else {}
-        db.dept_stats.replace_one({"_id": did}, {
-            "_id": did, "dept_name": name, "count": row.get("count", 0),
+        db.dept_stats.update_one({"_id": did, "refresh_generation": reserved}, {"$set": {
+            "dept_name": name, "count": row.get("count", 0),
             **{f: salary_text(row.get(f)) for f in ("avg_salary", "max_salary", "min_salary")},
             "refreshed_at": dt.datetime.now(UTC),
-        }, upsert=True)
+        }})
 
 
 def project(event, checkpoint=None, *, refresh=True):
@@ -103,7 +110,9 @@ def project(event, checkpoint=None, *, refresh=True):
         checkpoint("employee", event)
     log = {"action": op["action"], "emp_no": emp_no, "operator": op["operator"],
            "before": op["before"], "after": op["after"], "created_at": _utc(event["created_at"])}
-    db.operation_logs.update_one({"_id": event_id}, {"$setOnInsert": log}, upsert=True)
+    # An old replay must not resurrect an audit document past its retention.
+    if log["created_at"] >= dt.datetime.now(UTC) - dt.timedelta(seconds=config.OP_LOG_TTL_SECONDS):
+        db.operation_logs.update_one({"_id": event_id}, {"$setOnInsert": log}, upsert=True)
     if checkpoint:
         checkpoint("log", event)
     departments = {payload["dept_id"]: payload["dept_name"]}
