@@ -1,158 +1,56 @@
-# 项目二 架构设计：员工信息管理系统
+# 项目二 · 架构与数据说明
 
-> 选题已由教师确认。MySQL 8.0 为权威写入库，MongoDB 为派生读模型，两者通过**事务性 Outbox + 独立 Worker** 单向最终一致同步。本轮不开发正式前端，仅提供可演示、可测试的 JSON API。
-
-## 1. 总体架构
-
-```
-                        ┌──────────────────────────────────────────────┐
-                        │              Flask JSON API                  │
-                        │  命令侧(写)          │          查询侧(读)      │
-                        └─────────┬────────────┴────────────┬───────────┘
-                                  │ 写(事务)                  │ 只读
-                                  ▼                          ▼
-                        ┌──────────────────┐        ┌──────────────────┐
-                        │   MySQL 权威库    │        │  MongoDB 派生库   │
-                        │ staff_lab        │──Outbox│  staff_lab        │
-                        │ employees        │ 事件表 │  employees(宽表)  │
-                        │ salary_changes   │        │  dept_stats       │
-                        │ departments      │        │  operation_logs   │
-                        │ outbox_events    │        │  emp_no_counter   │
-                        │ emp_seq          │        └──────────────────┘
-                        └────────┬─────────┘             ▲
-                                 │  拉取 PENDING 事件      │ 幂等 Upsert 投影
-                                 ▼                         │
-                        ┌──────────────────┐               │
-                        │ Outbox Worker    │───────────────┘
-                        │ (独立进程/线程)   │  按 event_id 升序、同聚合保序
-                        └──────────────────┘
+```text
+命令 API ───────→ MySQL: 部门、员工、薪资流水、Outbox（同一事务）
+                         │ 工号业务键；UTC 微秒时间
+                         ▼
+                单 Worker：MySQL 会话锁 + 前序检查
+                         │ 唯一事件号和工号、幂等分步投影
+                         ▼
+查询 API ←────── MongoDB: 员工宽表、部门统计/目录、操作日志
+对账 CLI ←────── 只读两库；输出水位、状态和差异，不自动修复
 ```
 
-### 七条数据流向（对照指导书 2.2）
+## 4.3：A1–A6
 
-| # | 场景 | 数据流 | 读/写库 |
-|---|------|--------|---------|
-| 1 | 员工列表 | 客户端 → `/api/employees` → Mongo `employees` 分页/筛选/排序 | 读 Mongo |
-| 2 | 员工详情 | `/api/employees/<no>` → Mongo 宽表；未命中回源 MySQL（只读不回写） | 读 Mongo，兜底读 MySQL |
-| 3 | 新增员工 | POST → MySQL 事务：`employees` 插入 + `outbox_events` 写入；**不写 Mongo** | 写 MySQL |
-| 4 | 调薪/调岗/改档 | PUT（带 `expected_version` 乐观锁）→ 事务：更新 `employees` + 写 `salary_changes` + 写事件 | 写 MySQL |
-| 5 | 删除/恢复 | DELETE/restore → 事务：更新 `employees.deleted` 软删除标记 + 写事件 | 写 MySQL |
-| 6 | 部门统计 | `/api/departments/stats` 读物化 `dept_stats`（秒开）；`/realtime` 走聚合对比 | 读 Mongo |
-| 7 | 双库对账 | 对比 MySQL `employees` 与 Mongo `employees` → 缺档/薪资/状态/冗余差异 | 读两库，只报告不修复 |
+- **A1、A5：** 所有业务命令使用一个 MySQL InnoDB 事务。新增包含序列、员工和事件；调薪包含员工、薪资流水和事件，异常一同回滚。不在请求中写 MongoDB。两库不会在同一瞬间可见，MongoDB 不依赖多文档事务。
+- **A2：** 事件先随权威事务持久化，随后单向投影。事件仅在宽表、未超过保留期的日志和涉及部门统计都完成后才可标 `DONE`。持久化事件不是“无条件必达”：需要停机后重启；终态失败需要人工排查并重放。
+- **A3：** 页面/查询不写 MongoDB；唯一常规写者是 Worker。管理员初始化负责目录与索引；隔离测试操作不算业务写路径。
+- **A4：** 单行 MySQL 序列和连接级 `LAST_INSERT_ID` 生成工号；MongoDB 计数器只参加隔离对比实验，不能给正式员工分配工号。
+- **A6，为什么不用跨库事务：** 这里的强一致性要求是**权威事实与事件同成败**，两者本来就在一个 InnoDB 事务中。读模型可重建且允许秒级延迟。令请求同步等待另一数据库会把派生库故障传给权威写入，也不能只靠普通 MySQL 事务使 MongoDB 参与原子提交。Outbox 把暂时不可用改为可度量的积压。
+- **A6，为什么不双向同步：** 工号、薪资、状态、档案有唯一权威来源。允许派生库反写会绕过 MySQL 外键、版本与薪资流水，并引入循环和双向冲突。查询只读；发现差异时对账报告，不用 MongoDB 覆盖权威事实。
 
-## 2. MySQL 权威库设计
+## 5.1：指导书顺序的七条数据流
 
-字符集 `utf8mb4`，引擎 `InnoDB`，隔离业务库 `staff_lab`，应用账号 `staff_app` 仅授权该库（不触碰既有 `staff_env_acceptance`）。
+| # | 路径 | 触发、数据库及失败分支 |
+|---|---|---|
+| 1 | **新增员工** | Flask 校验对象、字段白名单、日期、金额和部门。MySQL 事务中分配工号、写主档、在提交前写快照事件；字段、外键、流水或写事件出错，权威写整体失败。 |
+| 2 | **修改与调岗** | 行锁＋客户端版本＋带版本的 UPDATE；不一致返回 409。薪资历史写前后金额、服务端演示操作者和时间；事件含完整前后值，调岗涉及新旧两部门；同事务回滚。 |
+| 3 | **离职与恢复** | `status=resigned` 与软删除标记相互独立。删除后列表和详情隐藏、两库保留数据；恢复只取消删除标记；复职单独将状态改回 active。两种路径都增加版本并投影。 |
+| 4 | **投影** | 一库只允许一个持有 MySQL 会话锁的 Worker。只选可用且没有未 DONE 前序的事件；退避/FAILED 会阻挡同工号后继，但不阻挡其他员工。按工号原子比较后覆盖宽表，日志按事件号只插入一次；总是补跑日志和统计，不能把员工水位误当完整完成标记。 |
+| 5 | **查询** | 默认每页 20，MongoDB 过滤部门及规范 ISO 日期、按唯一工号稳定排序；`count_documents` 取同谓词总数。详情未命中可回源 MySQL，仅读不回填；已软删不可通过详情读取。跨页“无漏重”验收使用稳定数据集；不承诺并发删改时 offset 分页跨请求快照。 |
+| 6 | **报表** | 平时查 MongoDB `dept_stats` 排序索引；对比或即时核查时，在 MongoDB 以一次聚合计算在职未删除员工的四项指标，并用本地部门目录补零。统计按人数降序；均不会查询实时 MySQL。 |
+| 7 | **故障分支** | Worker 停机不阻止权威提交；以积压数量、静止时长和追平耗时验收。异常指数退避，到上限置 FAILED 并发出包含事件号的结构化日志；确认原因后停 Worker、重放单条。对账输出水位、失败/同步中/差异与清洁四种状态；不自动改业务数据。 |
 
-### 2.1 四张业务表 + 一张序列表
+### 投影失败与重放边界
 
-| 表 | 关键字段 | 约束 / 索引 |
-|----|----------|-------------|
-| `departments` | `dept_id`(PK), `name`, `manager` | `name` 唯一 |
-| `employees` | `emp_no`(PK), `name`, `dept_id`(FK→departments), `salary` DECIMAL(10,2), `hire_date` DATE, `status` ENUM(active/resigned), `deleted` TINYINT, `profile` JSON, `version` INT, `created_at`, `updated_at` | 复合索引 `(dept_id, status)`；`version` 用于乐观锁 |
-| `salary_changes` | `change_id`(PK 自增), `emp_no`(FK), `old_salary`, `new_salary`, `changed_at`, `operator` | 复合索引 `(emp_no, changed_at)` |
-| `outbox_events` | `event_id`(PK 自增), `aggregate_id`(工号), `event_type`, `payload` JSON, `status` ENUM(PENDING/DONE/FAILED), `retry_count`, `last_error`, `created_at`, `available_at` | 复合索引 `(status, event_id)`、`(aggregate_id)` |
-| `emp_seq` | `id`(PK=1), `last_no` BIGINT | 单行，权威工号来源 |
+断点在员工写后、日志写后、统计完成后都可通过重投补齐。员工宽表水位和日志事件号分别保护各自文档；部门重算预留生成号后才读取宽表，陈旧刷新不能覆盖更新刷新。进程退出或会话断连会释放锁；失锁不做透明重连或用新连接确认旧任务。应用支持本机单实例进程；生产多实例、外部告警平台和自动监督重启不是此次实训的要求。故障现场保留 Worker stderr 和结构化日志。过保留期的历史事件重放不重新生成已过期日志。
 
-> 字段只增不减：在指导书要求的基础上增加 `deleted`（软删除）、`profile`（弹性档案权威源，JSON）、`version`（乐观锁）、`created_at/updated_at`。
+## 数据清单
 
-### 2.2 工号生成（A4）
+| MySQL | 字段与约束 |
+|---|---|
+| `departments` | 部门标识 PK，名称唯一、负责人 |
+| `employees` | 工号 PK；姓名、部门 FK、DECIMAL(10,2) 薪资、入职日、状态、软删除、JSON 档案、版本、创建/更新时间；部门＋状态索引 |
+| `salary_changes` | 自增流水号、工号 FK、薪资前后值、操作者、时间；工号＋时间索引 |
+| `outbox_events` | 事件号、工号、类型、负载、状态、次数、错误、可执行时间、UTC 微秒创建/完成时间；状态＋事件号、工号＋事件号＋状态 |
+| `emp_seq` | 权威序列，不作为员工实体 |
 
-- **生产来源**：`emp_seq` 单行 + `UPDATE emp_seq SET last_no=LAST_INSERT_ID(last_no+1)` → `SELECT LAST_INSERT_ID()`，连接级原子，10 线程并发不重号（实测 200/200 唯一）。
-- **对比实验**：Mongo `emp_no_counter` 集合 `findOneAndUpdate $inc` 同样并发安全，但**不作生产来源**，仅用于方案对比（见 `scripts/compare_empno.py`）。
+| MongoDB | 字段与约束 |
+|---|---|
+| `employees` | `_id` 工号唯一；姓名、部门标识及冗余名称、Decimal128 薪资、入职时间、在职/删除、档案及版本/事件水位。部门＋删除、姓名及组合列表索引。弹性档案权威源是 MySQL JSON，包括技能、项目、证书。 |
+| `dept_stats` | `_id` 部门唯一，部门名、人数、平均/最高/最低工资、刷新时间和内部生成号；人数降序索引。 |
+| `operation_logs` | `_id` 事件号唯一；动作、工号、前后值、演示操作者、事件 UTC 时间；时间 TTL 30 天。 |
+| `emp_no_counter` | 默认唯一键，当前值；仅为对比实验。 |
 
-## 3. MongoDB 派生库设计
-
-数据库 `staff_lab`，四个集合，`_id` 即业务键以简化幂等 upsert。
-
-| 集合 | 文档结构 | 索引 |
-|------|----------|------|
-| `employees`（宽表） | `_id`=工号, name, dept_id, dept_name, salary, hire_date, status, deleted, profile, version, last_event_id, projected_at | `_id` 唯一；`(dept_id, deleted)` 复合；`name`；`hire_date`；`(status, deleted)` |
-| `dept_stats`（物化） | `_id`=dept_id, dept_name, count, avg/max/min_salary, refreshed_at | `count` 降序 |
-| `operation_logs`（审计） | `_id`=event_id, action, emp_no, operator, before, after, created_at | TTL：`created_at` 30 天过期 |
-| `emp_no_counter`（实验） | `_id`='emp_no', current_max | 默认 `_id` |
-
-### 3.1 为什么宽表冗余 `dept_name`
-
-列表/详情需要部门名称，宽表预连接避免每次查询关联权威库；部门变更极少，由投影时从权威库取最新名称写入。
-
-## 4. Outbox 同步机制（核心）
-
-### 4.1 写入（A1 事务边界）
-任何员工写操作在**一个 MySQL 事务**内完成：① 更新 `employees`（含 `version+1`）→ ② 薪资变更时写 `salary_changes` → ③ 写一条 `outbox_events`（PENDING）。业务成功则事件必达；任一步失败整体回滚，不产生孤儿事件。请求内**绝不直接写 Mongo**。
-
-### 4.2 投影（独立 Worker，A2 单向）
-`scripts/run_worker.py` 独立进程循环调用 `projection.process_once()`：
-- 拉取 `status='PENDING' AND available_at<=NOW()` 按 `event_id ASC` 排序的一批；
-- 逐条 `replace_one({_id: emp_no}, doc, upsert=True)` 写宽表，`replace_one({_id: event_id})` 写操作日志；
-- 重算受影响部门的物化统计；
-- 成功 → 标 `DONE`。
-
-### 4.3 幂等
-- 宽表 `_id`=工号，重复投递 `replace_one` 结果不变；
-- 操作日志 `_id`=事件号，重复投递不新增；
-- 文档记录 `last_event_id`，已应用事件重试时直接跳过。
-
-### 4.4 有序
-- 事件按 `event_id` 全局递增，单 Worker 按序消费，天然保证同一员工事件顺序；
-- `last_event_id` 守卫：若旧事件在新事件之后重试，因 `event_id <= last_event_id` 被跳过，**不会回滚已应用的新状态**（实测验证）；
-- 同聚合内某事件失败会阻塞该聚合后续事件（加入 `blocked` 集合），保证不丢变更；跨聚合互不影响。
-
-### 4.5 防丢 / 重试 / 失败
-- 事件与业务同事务 → 业务成功事件必达；
-- 只有投影成功才标 `DONE`，失败则 `retry_count+1`、`available_at` 指数退避（2s·2^n）；
-- 超过 `OUTBOX_MAX_RETRY`（默认 5）标 `FAILED`，记录 `last_error`，**不自动修复**，交由对账/人工；
-- 实测：构造坏事件（payload 缺 emp_no）→ 标 FAILED，不阻塞其他员工，对账仍干净。
-
-## 5. 双库对账机制（F7）
-
-`src/services/reconcile.py` 对比权威库与派生库 `employees`，输出四类差异，**只报告不自动修复**：
-
-- 缺档 `missing`：MySQL 有、Mongo 无；
-- 薪资差异 `salary_diff`：同一工号薪资不等；
-- 状态差异 `status_diff`：`status` 或 `deleted` 标记不一致；
-- 冗余 `extra`：Mongo 有、MySQL 无。
-
-`scripts/reconcile.py` 为 CLI，差异为 0 退出码 0。验收全程多次对账均为 0。
-
-## 6. 并发与一致性
-
-| 机制 | 实现 | 效果 |
-|------|------|------|
-| 写并发防覆盖 | `employees.version` 乐观锁：`UPDATE ... WHERE emp_no=? AND version=?`，rowcount=0 → 409 | 并发修改不相互覆盖，返回 `current_version` 供重试 |
-| 工号并发 | 权威序列 `LAST_INSERT_ID` 原子自增 | 10 线程 10 个不重复工号 |
-| 跨库一致 | Outbox 单向最终一致 + 对账兜底 | Worker 停机 10 分钟级积压，重启后清零，对账归 0 |
-
-## 7. 目录与运行
-
-```
-src/
-  app.py                 # Flask 应用工厂 + 路由
-  config.py              # 配置（本地凭据，不入库）
-  db_mysql.py / db_mongo.py
-  errors.py
-  services/
-    employee_service.py  # 命令侧：增改删恢复 + 乐观锁 + 薪资留痕 + 同事务写 Outbox
-    projection.py        # Worker：幂等有序投影 + 部门统计
-    query_service.py     # 查询侧：只读 Mongo
-    reconcile.py         # 双库对账
-sql/
-  01_schema_mysql.sql    # 4 表 + 序列
-  02_indexes_mongo.js    # 4 集合索引
-  03_seed_departments.sql
-scripts/
-  apply_schema.py        # 建表建索引（凭据进程内读取）
-  run_worker.py          # 独立 Worker
-  reconcile.py           # 对账 CLI
-  seed_data.py           # 生成 N 条演示数据（经 Outbox 投影）
-  compare_empno.py       # 工号生成方案对比实验
-  run_acceptance.py      # 综合验收（F1-F7 + N1-N4）
-```
-
-运行顺序：
-```bash
-.venv/bin/python scripts/apply_schema.py     # 建表建索引
-.venv/bin/python scripts/run_worker.py &     # 启动同步 Worker
-.venv/bin/python -m src.app                  # 启动 API (127.0.0.1:5000)
-.venv/bin/python scripts/run_acceptance.py   # 跑验收
-```
+MySQL 与 MongoDB 以工号关联，不跨库 JOIN。金额 API 使用定点字符串；不可把浮点输入误当双库权威。静默对账核对缺档、多档、薪资、状态和关键字段；同步进行期间不可误宣布清洁。业务一致性验收另比对终态事件、有效期内日志 ID 和部门统计。
